@@ -1,7 +1,8 @@
 import { address, buildId, check, digest, fields, identifier, integer, list, unique } from '../contracts.js';
+import { EVENT_LIMIT } from '../capture/stream.js';
 
 const verdicts = new Set(['pass', 'violation', 'incomplete']);
-const MAX_EVENTS = 75000;
+const MAX_EVENTS = EVENT_LIMIT;
 const mandatoryTraceFields = ['machine', 'clock', 'events', 'sha256'];
 
 function verdict(value) {
@@ -71,9 +72,11 @@ function evidenceFields(value, stage, maxSeq) {
   const end = episode(value, stage, maxSeq);
   const categories = Object.keys(value.counts);
   fields(value.evidence, categories);
+  // 计数上界为采集事件总数：阶段内还包含 ENTER/LEAVE 等非探针记录，
+  // 且恢复重建的证据来自交班快照，不能用阶段首尾序号差限制累计命中数。
   for (const category of categories) {
     identifier(category, '证据类别');
-    const occurrences = integer(value.counts[category], '证据计数', 1, end - value.firstSeq - 1);
+    const occurrences = integer(value.counts[category], '证据计数', 1, maxSeq);
     const rows = list(
       value.evidence[category], '观察证据',
       row => probe(row, category, value.firstSeq, end),

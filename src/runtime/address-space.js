@@ -82,6 +82,36 @@ class Mappings {
       fileOffset: mapping.offset + pc - mapping.start,
     };
   }
+
+  snapshot() {
+    return {
+      certain: this.#certain,
+      mappings: this.#ordered.map(entry => ({
+        id: entry.id,
+        start: entry.start.toString(16),
+        end: entry.end.toString(16),
+        offset: entry.offset.toString(16),
+        image: entry.image,
+      })),
+    };
+  }
+
+  static restore(data) {
+    const mappings = new Mappings();
+    mappings.#certain = data.certain;
+    for (const row of data.mappings) {
+      const entry = {
+        id: row.id,
+        start: BigInt('0x' + row.start),
+        end: BigInt('0x' + row.end),
+        offset: BigInt('0x' + row.offset),
+        image: row.image,
+      };
+      mappings.#byId.set(entry.id, entry);
+      mappings.#ordered.push(entry);
+    }
+    return mappings;
+  }
 }
 
 export class ProcessEpisodes {
@@ -143,5 +173,31 @@ export class ProcessEpisodes {
 
   openInstances() {
     return Array.from(this.#byPid.values());
+  }
+
+  snapshot() {
+    return {
+      byPid: Array.from(this.#byPid, ([pid, instance]) => [pid, {
+        key: instance.key,
+        role: instance.role,
+        mappings: instance.mappings.snapshot(),
+      }]),
+      lifetime: Array.from(this.#lifetime, ([pid, epoch]) => [pid, epoch]),
+    };
+  }
+
+  static restore(data) {
+    const manager = new ProcessEpisodes();
+    for (const [pid, epoch] of data.lifetime) {
+      manager.#lifetime.set(Number(pid), epoch);
+    }
+    for (const [pid, row] of data.byPid) {
+      manager.#byPid.set(Number(pid), {
+        key: row.key,
+        role: row.role,
+        mappings: Mappings.restore(row.mappings),
+      });
+    }
+    return manager;
   }
 }

@@ -3,6 +3,7 @@ import { explain } from './dossier/explain.js';
 import { analyze } from './dossier/analyze.js';
 import { readReport, saveReport } from './dossier/archive.js';
 import { compareReports } from './dossier/compare.js';
+import { handoff, resume, showHandoff } from './dossier/handoff.js';
 import { InputError } from './contracts.js';
 
 const USAGE = [
@@ -12,6 +13,9 @@ const USAGE = [
   'node src/cli.js analyze <演练清单> <归档目录>',
   'node src/cli.js show <归档目录> <演练编号>',
   'node src/cli.js compare <归档目录> <基准编号> <候选编号>',
+  'node src/cli.js handoff <演练清单> <交班目录> [演练编号]',
+  'node src/cli.js resume <演练清单> <交班目录> <归档目录> [演练编号]',
+  'node src/cli.js handoff-show <交班目录> <演练编号>',
 ].join('\n');
 
 async function execute([command, ...args]) {
@@ -20,7 +24,7 @@ async function execute([command, ...args]) {
   }
   if (command === 'explain' && (args.length === 4 || args.length === 5)) {
     const [manifest, root, run, first, last = first] = args;
-    if (![first, last].every(value => /^[1-9][0-9]{0,4}$/.test(value))) {
+    if (![first, last].every(value => /^[1-9][0-9]{0,9}$/.test(value))) {
       throw new InputError('事件序号需要正整数');
     }
     return explain(manifest, await readReport(root, run), Number(first), Number(last));
@@ -36,6 +40,15 @@ async function execute([command, ...args]) {
   if (command === 'compare' && args.length === 3) {
     const [before, after] = await Promise.all([readReport(args[0], args[1]), readReport(args[0], args[2])]);
     return compareReports(before, after);
+  }
+  if (command === 'handoff' && (args.length === 2 || args.length === 3)) {
+    return handoff(args[0], args[1], args[2]);
+  }
+  if (command === 'resume' && (args.length === 3 || args.length === 4)) {
+    return resume(args[0], args[1], args[2], args[3]);
+  }
+  if (command === 'handoff-show' && args.length === 2) {
+    return showHandoff(args[0], args[1]);
   }
   throw new InputError('命令或参数无效\n' + USAGE);
 }

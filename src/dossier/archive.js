@@ -1,7 +1,7 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { link, mkdir, open, unlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { canonical, check, digest, fields, identifier, parseJson, readBounded, sha256 } from '../contracts.js';
+import { canonicalHash, check, digest, fields, identifier, parseJson, readBounded, sha256 } from '../contracts.js';
 
 import { validateReportShape } from './report-format.js';
 
@@ -13,12 +13,13 @@ function pathFor(root, run) {
 
 export function sealReport(report) {
   validateReportShape(report);
-  return { schema: 1, digest: sha256(canonical(report)), report };
+  return { schema: 1, digest: canonicalHash(report, createHash('sha256')).digest('hex'), report };
 }
 
 export function verifyReport(envelope, expectedRun) {
   fields(envelope, ['schema', 'digest', 'report']);
   check(envelope.schema === 1, '归档信封版本无效');
+  check(!('kind' in envelope) || envelope.kind !== 'cipher-route-handoff', '交班快照不能作为归档报告读取');
   digest(envelope.digest);
   const sealed = sealReport(envelope.report);
   check(sealed.digest === envelope.digest, '归档报告摘要不符');
@@ -46,6 +47,7 @@ async function syncDirectory(root) {
 export async function saveReport(root, report) {
   const destination = pathFor(root, report.run);
   const envelope = sealReport(report);
+  const digest = envelope.digest;
   const bytes = Buffer.from(JSON.stringify(envelope) + '\n');
   check(bytes.length <= REPORT_LIMIT, '归档报告超过文件限制');
   await mkdir(root, { recursive: true });
@@ -66,11 +68,11 @@ export async function saveReport(root, report) {
         throw error;
       }
       const previous = await readReport(root, report.run);
-      check(previous.digest === envelope.digest, '演练编号已归档其他内容：' + report.run);
+      check(previous.digest === digest, '演练编号已归档其他内容：' + report.run);
       created = false;
     }
     await syncDirectory(root);
-    return { run: report.run, digest: envelope.digest, created };
+    return { run: report.run, digest, created };
   } finally {
     await unlink(temporary).catch(error => {
       if (error.code !== 'ENOENT') {

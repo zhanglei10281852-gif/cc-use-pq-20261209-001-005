@@ -1,7 +1,11 @@
 import { TextDecoder } from 'node:util';
+import { open } from 'node:fs/promises';
 import { address, check, identifier, InputError, integer } from '../contracts.js';
 
-const MARKER_LIMIT = 12 * 1024 * 1024;
+export const MARKER_LIMIT = 192 * 1024 * 1024;
+const MARKER_EVENT_LIMIT = 5_000_000;
+const CHUNK_SIZE = 1024 * 1024;
+const MAX_LINE = 60 * 1024;
 const DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const TID_MAX = 0x7fffffff;
 
@@ -71,6 +75,24 @@ function eventPayload(op, args, images) {
   }
 }
 
+function markerLine(line, index, images) {
+  check(line.length > 0 && line.length <= MAX_LINE, '执行标记长度无效');
+  const [op, ns, pid, ...args] = line.split('\t');
+  if (op === 'COMPLETE') {
+    check(pid === undefined && args.length === 0, '完成标记后存在多余数据');
+    return { complete: number(ns, '标记总数', MARKER_EVENT_LIMIT) };
+  }
+  address(ns, '单调时钟');
+  const event = {
+    ...eventPayload(op, args, images),
+    seq: index,
+    ns,
+    pid: number(pid, '进程号'),
+  };
+  check(event.seq <= MARKER_EVENT_LIMIT, '执行标记数量超限');
+  return { event };
+}
+
 export function unpackMarkers(bytes, images) {
   check(bytes.length <= MARKER_LIMIT && bytes.at(-1) === 10, '标记文件超限或末行不完整');
   let data;
@@ -84,24 +106,15 @@ export function unpackMarkers(bytes, images) {
   const events = [];
   let completed = false;
   for (let index = 1; index < rows.length; index += 1) {
-    const row = rows[index];
     try {
-      check(row.length > 0 && row.length <= 60 * 1024, '执行标记长度无效');
-      const [op, ns, pid, ...args] = row.split('\t');
-      if (op === 'COMPLETE') {
-        check(index === rows.length - 1 && pid === undefined, '完成标记后存在多余数据');
-        check(number(ns, '标记总数', 75000) === events.length, '执行标记计数不匹配');
+      const parsed = markerLine(rows[index], index, images);
+      if (parsed.complete !== undefined) {
+        check(index === rows.length - 1, '完成标记后存在多余数据');
+        check(parsed.complete === events.length, '执行标记计数不匹配');
         completed = true;
         continue;
       }
-      address(ns, '单调时钟');
-      events.push({
-        ...eventPayload(op, args, images),
-        seq: index,
-        ns,
-        pid: number(pid, '进程号'),
-      });
-      check(events.length <= 75000, '执行标记数量超限');
+      events.push(parsed.event);
     } catch (cause) {
       throw new InputError('执行标记第 ' + (index + 1) + ' 行：' + cause.message, { cause });
     }
@@ -110,4 +123,63 @@ export function unpackMarkers(bytes, images) {
   return events;
 }
 
-export { MARKER_LIMIT };
+/**
+ * 流式读取标记文件：分块扫描，行缓冲有界，事件逐条产出，不整体载入。
+ * 末尾无换行的半条记录会被忽略（交班恢复后再随补全内容重新解析）。
+ */
+export async function* streamMarkers(path, images) {
+  const file = await open(path, 'r');
+  const chunk = Buffer.allocUnsafe(CHUNK_SIZE);
+  let carry = '';
+  let total = 0;
+  let headerSeen = false;
+  let emitted = 0;
+  let declared = null;
+  try {
+    while (true) {
+      const read = await file.read(chunk, 0, chunk.length, total);
+      if (read.bytesRead === 0) {
+        break;
+      }
+      total += read.bytesRead;
+      check(total <= MARKER_LIMIT, '标记文件超限');
+      carry += DECODER.decode(chunk.subarray(0, read.bytesRead), { stream: true });
+      let cursor = 0;
+      while (true) {
+        const newline = carry.indexOf('\n', cursor);
+        if (newline === -1) {
+          carry = carry.slice(cursor);
+          break;
+        }
+        const line = carry.slice(cursor, newline);
+        cursor = newline + 1;
+        check(line.length > 0 && line.length <= MAX_LINE, '执行标记长度无效');
+        if (!headerSeen) {
+          check(line === 'CIPHER-MARKERS\t1', '不支持的执行标记格式');
+          headerSeen = true;
+          continue;
+        }
+        let parsed;
+        try {
+          parsed = markerLine(line, emitted + 1, images);
+        } catch (cause) {
+          throw new InputError('执行标记第 ' + (emitted + 2) + ' 行：' + cause.message, { cause });
+        }
+        if (parsed.complete !== undefined) {
+          declared = parsed.complete;
+          check(cursor === carry.length, '完成标记后存在多余数据');
+          carry = '';
+          break;
+        }
+        emitted += 1;
+        check(emitted <= MARKER_EVENT_LIMIT, '执行标记数量超限');
+        yield parsed.event;
+      }
+    }
+    check(headerSeen, '不支持的执行标记格式');
+    check(declared !== null, '执行标记未正常结束');
+    check(declared === emitted, '执行标记计数不匹配');
+  } finally {
+    await file.close();
+  }
+}

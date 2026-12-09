@@ -70,6 +70,29 @@ class PhaseEvidence {
       evidence: Object.fromEntries(this.support),
     };
   }
+
+  snapshot() {
+    return {
+      identity: this.identity,
+      contractKey: this.contract.process + '/' + this.contract.phase,
+      firstSeq: this.firstSeq,
+      finalSeq: this.finalSeq,
+      gaps: [...this.gaps],
+      counts: [...this.counts],
+      support: [...this.support],
+    };
+  }
+
+  static restore(data, contract) {
+    const item = new PhaseEvidence(contract, { key: data.identity.instance, role: data.identity.process }, {
+      seq: data.firstSeq, tid: data.identity.tid, phase: data.identity.phase, episode: data.identity.episode,
+    });
+    item.finalSeq = data.finalSeq;
+    item.gaps = new Set(data.gaps);
+    item.counts = new Map(data.counts);
+    item.support = new Map(data.support);
+    return item;
+  }
 }
 
 export class Coverage {
@@ -176,9 +199,94 @@ export class Coverage {
     this.#used.delete(instance.key);
   }
 
-  report(openInstances) {
-    for (const instance of openInstances) {
-      this.closeInstance(instance, 'capture-ended-with-open-phase', null);
+  openThreads(key) {
+    return this.#open.get(key) ? Array.from(this.#open.get(key).entries()) : [];
+  }
+
+  /** 交班可见的阶段进度：逐阶段汇总已纳入计数，不含最终判定。 */
+  progress() {
+    return [...this.#stages].map(([contract, episodes]) => ({
+      stage: contract.process + '/' + contract.phase,
+      episodes: episodes.map(item => ({
+        ...item.identity,
+        firstSeq: item.firstSeq,
+        finalSeq: item.finalSeq,
+        counts: Object.fromEntries(item.counts),
+        gaps: [...item.gaps].sort(),
+      })),
+    }));
+  }
+
+  unscopedCount() {
+    return this.#unscoped;
+  }
+
+  lossCount() {
+    return this.#loss;
+  }
+
+  snapshot() {
+    return {
+      stages: [...this.#stages].map(([contract, list]) => [
+        contract.process + '/' + contract.phase,
+        list.map(item => item.snapshot()),
+      ]),
+      open: [...this.#open].map(([key, threads]) => [key, [...threads].map(([tid, current]) => [
+        tid, { episode: current.episode, evidence: current.evidence?.snapshot() ?? null },
+      ])]),
+      witnesses: [...this.#witnesses].map(([contract, seen]) => [
+        contract.process + '/' + contract.phase,
+        [...seen.values()],
+      ]),
+      used: [...this.#used].map(([key, episodes]) => [key, [...episodes]]),
+      unscoped: this.#unscoped,
+      loss: this.#loss,
+    };
+  }
+
+  static restore(data, policy) {
+    const coverage = new Coverage(policy);
+    const contracts = new Map(policy.stages().map(contract => [contract.process + '/' + contract.phase, contract]));
+    // 阶段证据对象在 #stages 与 #open 之间必须共享同一实例，
+    // 否则恢复后写入打开阶段的探针不会反映到最终阶段汇总。
+    const evidenceByIdentity = new Map();
+    function sharedEvidence(row) {
+      if (!row) {
+        return null;
+      }
+      const id = JSON.stringify(row.identity);
+      if (!evidenceByIdentity.has(id)) {
+        evidenceByIdentity.set(id, PhaseEvidence.restore(row, contracts.get(row.contractKey)));
+      }
+      return evidenceByIdentity.get(id);
+    }
+    coverage.#stages = new Map(data.stages.map(([key, rows]) => [
+      contracts.get(key),
+      rows.map(row => sharedEvidence(row)),
+    ]));
+    coverage.#open = new Map(data.open.map(([key, threads]) => [key, new Map(threads.map(([tid, current]) => [
+      Number(tid),
+      { episode: current.episode, evidence: sharedEvidence(current.evidence) },
+    ]))]));
+    coverage.#witnesses = new Map(data.witnesses.map(([key, rows]) => {
+      const contract = contracts.get(key);
+      const seen = new Map();
+      for (const row of rows) {
+        seen.set(JSON.stringify([row.role, row.symbol, row.category]), row);
+      }
+      return [contract, seen];
+    }));
+    coverage.#used = new Map(data.used.map(([key, episodes]) => [key, new Set(episodes)]));
+    coverage.#unscoped = data.unscoped;
+    coverage.#loss = data.loss;
+    return coverage;
+  }
+
+  report(openInstances, { closeOpen = true } = {}) {
+    if (closeOpen) {
+      for (const instance of openInstances) {
+        this.closeInstance(instance, 'capture-ended-with-open-phase', null);
+      }
     }
     const stages = [];
     for (const [contract, evidence] of this.#stages) {

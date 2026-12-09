@@ -96,6 +96,44 @@ export function canonical(value) {
   return serialized;
 }
 
+/**
+ * 流式 canonical：直接把规范化 JSON 分块喂给哈希，不构造整份字符串，
+ * 使大报告封存的额外内存与单条记录而非整份报告成比例。
+ */
+export function canonicalHash(value, hasher) {
+  function emit(node) {
+    if (Array.isArray(node)) {
+      hasher.update('[');
+      node.forEach((item, index) => {
+        if (index > 0) {
+          hasher.update(',');
+        }
+        emit(item);
+      });
+      hasher.update(']');
+      return;
+    }
+    if (node !== null && typeof node === 'object') {
+      hasher.update('{');
+      const keys = Object.keys(node).sort();
+      keys.forEach((key, index) => {
+        if (index > 0) {
+          hasher.update(',');
+        }
+        hasher.update(JSON.stringify(key) + ':');
+        emit(node[key]);
+      });
+      hasher.update('}');
+      return;
+    }
+    const serialized = JSON.stringify(node);
+    check(serialized !== undefined, '归档数据含有不可序列化值');
+    hasher.update(serialized);
+  }
+  emit(value);
+  return hasher;
+}
+
 export async function enclosedFile(root, name) {
   check(typeof name === 'string' && name.length <= 240 && !isAbsolute(name), '采集资料路径无效');
   const segments = name.split('/');

@@ -1,99 +1,14 @@
 import { createHash } from 'node:crypto';
-import { TextDecoder } from 'node:util';
+import { open } from 'node:fs/promises';
+import { check, sha256 } from '../contracts.js';
 import {
-  address, buildId, check, digest, fields, identifier, InputError, integer, list, parseJson, sha256,
-} from '../contracts.js';
+  decodeLine, EVENT_LIMIT, eventRow, headerRow, sealRow, TRACE_LIMIT,
+} from './trace-parse.js';
 
-export const TRACE_LIMIT = 16 * 1024 * 1024;
-const LINE_LIMIT = 64 * 1024;
-const EVENT_LIMIT = 75000;
-const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+export { TRACE_LIMIT, EVENT_LIMIT };
 
-function decodeLine(bytes, number) {
-  check(bytes.length > 0 && bytes.length <= LINE_LIMIT, '采集第 ' + number + ' 行长度无效');
-  try {
-    return parseJson(decoder.decode(bytes), '采集第 ' + number + ' 行');
-  } catch (cause) {
-    throw new InputError('采集第 ' + number + ' 行编码或记录无效', { cause });
-  }
-}
-
-function header(row) {
-  fields(row, ['kind', 'version', 'run', 'machine', 'clock', 'pageSize']);
-  check(row.kind === 'header' && row.version === 1, '不支持的采集格式');
-  check(row.machine === 'x86_64' && row.clock === 'monotonic-ns', '不支持的采集架构或时钟');
-  check(row.pageSize === 4096, '不支持的采集页大小');
-  identifier(row.run, '演练编号');
-  return row;
-}
-
-function processId(value) {
-  return integer(value, '进程号', 1, 0x7fffffff);
-}
-
-function threadId(value) {
-  return integer(value, '线程号', 1, 0x7fffffff);
-}
-
-function mapping(row) {
-  fields(row, ['id', 'start', 'end', 'offset', 'image']);
-  identifier(row.id, '映射编号');
-  const start = address(row.start);
-  const end = address(row.end);
-  const offset = address(row.offset, '文件偏移');
-  check(start < end && [start, end, offset].every(value => value % 4096n === 0n), '映射范围需要按页对齐');
-  check(offset + end - start <= (1n << 64n), '映射文件范围溢出');
-  if (row.image !== null) {
-    buildId(row.image);
-  }
-  return { id: row.id, start, end, offset, image: row.image };
-}
-
-const COMMON = ['kind', 'seq', 'ns', 'pid'];
-
-function event(row, expectedSeq, previousNs) {
-  const seq = integer(row.seq, '事件序号', 1, EVENT_LIMIT);
-  check(seq === expectedSeq, '采集序号不连续：' + expectedSeq);
-  const ns = address(row.ns, '单调时钟');
-  check(ns >= previousNs, '采集时钟回退：' + seq);
-  const pid = processId(row.pid);
-  const common = { seq, ns, pid, kind: row.kind };
-  switch (row.kind) {
-    case 'process-open':
-      fields(row, [...COMMON, 'process']);
-      return { ...common, process: identifier(row.process, '进程角色') };
-    case 'process-close':
-      fields(row, COMMON);
-      return common;
-    case 'map':
-      fields(row, [...COMMON, 'map']);
-      return { ...common, map: mapping(row.map) };
-    case 'unmap':
-      fields(row, [...COMMON, 'id']);
-      return { ...common, id: identifier(row.id, '映射编号') };
-    case 'map-reset':
-      fields(row, [...COMMON, 'maps']);
-      return { ...common, maps: list(row.maps, '映射快照', mapping, 1024) };
-    case 'phase-enter':
-      fields(row, [...COMMON, 'tid', 'phase', 'episode']);
-      return {
-        ...common, tid: threadId(row.tid),
-        phase: identifier(row.phase, '业务阶段'), episode: identifier(row.episode, '阶段实例'),
-      };
-    case 'phase-leave':
-      fields(row, [...COMMON, 'tid', 'episode']);
-      return { ...common, tid: threadId(row.tid), episode: identifier(row.episode, '阶段实例') };
-    case 'probe':
-      fields(row, [...COMMON, 'tid', 'pc']);
-      return { ...common, tid: threadId(row.tid), pc: address(row.pc, '探针地址') };
-    case 'loss':
-      fields(row, [...COMMON, 'lost', 'scope']);
-      check(row.scope === 'maps' || row.scope === 'probes' || row.scope === 'both', '丢失范围无效');
-      return { ...common, scope: row.scope, lost: integer(row.lost, '丢失记录数', 1, 0x7fffffff) };
-    default:
-      throw new InputError('未知采集事件 ' + row.kind);
-  }
-}
+const CHUNK_SIZE = 1024 * 1024;
+const MAX_LINE = 64 * 1024;
 
 export function readTrace(bytes) {
   check(Buffer.isBuffer(bytes) && bytes.length <= TRACE_LIMIT && bytes.at(-1) === 10, '采集超限或末行不完整');
@@ -110,15 +25,14 @@ export function readTrace(bytes) {
     const row = decodeLine(bytes.subarray(offset, end), number);
     check(row && typeof row === 'object' && !Array.isArray(row), '采集记录需要对象');
     if (number === 1) {
-      first = header(row);
+      first = headerRow(row);
     } else if (row.kind === 'seal') {
-      fields(row, ['kind', 'events', 'sha256']);
-      check(row.events === events.length && digest(row.sha256) === body.digest('hex'), '采集封存校验失败');
+      sealRow(row, events.length, body.digest('hex'));
       check(end === bytes.length - 1, '封存记录后还有数据');
       sealed = true;
       break;
     } else {
-      const next = event(row, events.length + 1, previousNs);
+      const next = eventRow(row, events.length + 1, previousNs);
       events.push(next);
       previousNs = next.ns;
     }
@@ -127,4 +41,179 @@ export function readTrace(bytes) {
   }
   check(sealed, '采集缺少封存记录');
   return { header: first, events, traceDigest: sha256(bytes) };
+}
+
+/**
+ * 定长内存扫描器：每次至多保留一个 1 MiB 分块和一条行缓冲，不保存全部事件。
+ * allowUnsealed 允许采集仍在增长时交班：末尾没有换行的半条记录留在行缓冲，
+ * 不计入事件、不进入前缀摘要；下次重扫时重新解析补全后的整行。
+ */
+export class TraceScanner {
+  #file;
+  #path;
+  #allowUnsealed;
+  #chunk = Buffer.allocUnsafe(CHUNK_SIZE);
+  #have = 0;
+  #cursor = 0;
+  #carry = Buffer.alloc(0);
+  #body = createHash('sha256');
+  #whole = createHash('sha256');
+  #header;
+  #events = 0;
+  #fileBytes = 0;
+  #previousNs = 0n;
+  #lineNumber = 0;
+  #sealed = false;
+  #closed = false;
+  #finished = false;
+
+  constructor(file, path, allowUnsealed) {
+    this.#file = file;
+    this.#path = path;
+    this.#allowUnsealed = allowUnsealed;
+  }
+
+  static async open(path, { allowUnsealed = false } = {}) {
+    const file = await open(path, 'r');
+    try {
+      const stat = await file.stat();
+      check(stat.isFile() && stat.size > 0 && stat.size <= TRACE_LIMIT, '采集超限或不是普通文件');
+    } catch (error) {
+      await file.close();
+      throw error;
+    }
+    return new TraceScanner(file, path, allowUnsealed);
+  }
+
+  get header() {
+    return this.#header;
+  }
+
+  get events() {
+    return this.#events;
+  }
+
+  get sealed() {
+    return this.#sealed;
+  }
+
+  get path() {
+    return this.#path;
+  }
+
+  async fileSize() {
+    return (await this.#file.stat()).size;
+  }
+
+  /** 已确认完整记录覆盖的字节数（不含分块中未消费部分与末尾半行）。 */
+  verifiedBytes() {
+    return this.#fileBytes - (this.#have - this.#cursor) - this.#carry.length;
+  }
+
+  prefixDigest() {
+    return this.#body.copy().digest('hex');
+  }
+
+  traceDigest() {
+    return this.#whole.copy().digest('hex');
+  }
+
+  checkpointPrefix() {
+    return {
+      run: this.#header.run,
+      events: this.#events,
+      bytes: this.verifiedBytes(),
+      prefixSha256: this.prefixDigest(),
+    };
+  }
+
+  iterator() {
+    const self = this;
+    return {
+      next: () => self.#next(),
+      return: async () => {
+        await self.close();
+        return { value: undefined, done: true };
+      },
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+    };
+  }
+
+  /** 取下一条事件记录；表头与封存行在内部消化，返回 null 表示本拍没有事件。 */
+  async #next() {
+    while (!this.#finished) {
+      const newline = this.#chunk.indexOf(10, this.#cursor);
+      if (newline === -1 || newline >= this.#have) {
+        if (!await this.#reload()) {
+          if (this.#sealed) {
+            this.#finished = true;
+            return { value: undefined, done: true };
+          }
+          check(this.#allowUnsealed, '采集缺少封存记录');
+          check(this.#header !== undefined, '采集缺少表头记录');
+          // 未封存交班：末尾没有换行的半条记录留在行缓冲，不计入事件与前缀摘要。
+          this.#finished = true;
+          return { value: undefined, done: true };
+        }
+        continue;
+      }
+      const lineBytes = this.#carry.length === 0
+        ? this.#chunk.subarray(this.#cursor, newline)
+        : Buffer.concat([this.#carry, this.#chunk.subarray(this.#cursor, newline)]);
+      check(lineBytes.length < MAX_LINE, '采集行长度无效');
+      this.#carry = Buffer.alloc(0);
+      this.#cursor = newline + 1;
+      this.#lineNumber += 1;
+      const row = decodeLine(lineBytes, this.#lineNumber);
+      check(row && typeof row === 'object' && !Array.isArray(row), '采集记录需要对象');
+      const line = Buffer.concat([lineBytes, Buffer.from('\n')]);
+      if (this.#lineNumber === 1) {
+        this.#header = headerRow(row);
+        this.#body.update(line);
+        continue;
+      }
+      if (row.kind === 'seal') {
+        sealRow(row, this.#events, this.#body.copy().digest('hex'));
+        this.#sealed = true;
+        check(this.#cursor === this.#have, '封存记录后还有数据');
+        check(this.verifiedBytes() === (await this.#file.stat()).size, '封存记录后还有数据');
+        this.#finished = true;
+        return { value: undefined, done: true };
+      }
+      const event = eventRow(row, this.#events + 1, this.#previousNs);
+      this.#body.update(line);
+      this.#events += 1;
+      check(this.#events <= EVENT_LIMIT, '采集事件数量超限');
+      this.#previousNs = event.ns;
+      return { value: event, done: false };
+    }
+    return { value: undefined, done: true };
+  }
+
+  /** 把分块剩余字节并入行缓冲并读取下一块；文件结束返回 false。 */
+  async #reload() {
+    if (this.#cursor < this.#have) {
+      this.#carry = Buffer.concat([this.#carry, this.#chunk.subarray(this.#cursor, this.#have)]);
+      check(this.#carry.length < MAX_LINE, '采集行长度无效');
+    }
+    const read = await this.#file.read(this.#chunk, 0, this.#chunk.length, this.#fileBytes);
+    if (read.bytesRead === 0) {
+      return false;
+    }
+    this.#fileBytes += read.bytesRead;
+    check(this.#fileBytes <= TRACE_LIMIT, '采集超限或末行不完整');
+    this.#whole.update(this.#chunk.subarray(0, read.bytesRead));
+    this.#have = read.bytesRead;
+    this.#cursor = 0;
+    return true;
+  }
+
+  async close() {
+    if (!this.#closed) {
+      this.#closed = true;
+      await this.#file.close();
+    }
+  }
 }
